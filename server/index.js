@@ -36,28 +36,33 @@ async function startServer() {
   const database = client.db(databaseName);
   const workspaces = database.collection('workspaces');
   const noteDocuments = database.collection('notes');
+  const pageDocuments = database.collection('pages');
   await noteDocuments.createIndex({ workspaceId: 1, order: 1 });
+  await pageDocuments.createIndex({ workspaceId: 1, order: 1 });
+  await pageDocuments.createIndex({ workspaceId: 1, id: 1 });
   const app = express();
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '8mb' }));
   app.use('/api/auth', authRouter);
   app.use('/api', requireAuth);
 
   app.get('/api/state', async (request, response, next) => {
     try {
-      const [workspace, storedNotes] = await Promise.all([
+      const [workspace, storedNotes, storedPages] = await Promise.all([
         workspaces.findOne({ _id: 'default' }, { projection: { _id: 0 } }),
         noteDocuments.find({ workspaceId: 'default' }).sort({ order: 1 }).toArray(),
+        pageDocuments.find({ workspaceId: 'default' }).sort({ order: 1 }).toArray(),
       ]);
       const notes = storedNotes.map(({ _id, workspaceId, order, ...note }) => note);
+      const pages = storedPages.map(({ _id, workspaceId, order, ...page }) => page);
       const rawStickyNotes = workspace?.stickyNotes || [];
       const stickyNotes = keepActiveStickyNotes(rawStickyNotes);
       if (workspace && JSON.stringify(rawStickyNotes) !== JSON.stringify(stickyNotes)) {
         await workspaces.updateOne({ _id: 'default' }, { $set: { stickyNotes } });
       }
-      const state = workspace ? { ...workspace, notes: notes.length ? notes : workspace.notes || [], stickyNotes } : null;
+      const state = workspace ? { ...workspace, notes: notes.length ? notes : workspace.notes || [], stickyNotes, pages } : null;
       response.json({ state, isNew: !workspace });
     } catch (error) {
       next(error);
@@ -66,8 +71,15 @@ async function startServer() {
 
   app.put('/api/state', async (request, response, next) => {
     try {
-      const { categories, pinned, settings, notepad, stickyNotes, notes = [], activeNoteId = null } = request.body || {};
+      const { categories, pinned, settings, notepad, stickyNotes, notes = [], activeNoteId = null, pages, activePageId = null } = request.body || {};
+      // `pages` is optional so older clients (or imports without pages) never wipe the Notion-style pages.
+      const validPages = pages === undefined || (
+        Array.isArray(pages) &&
+        pages.every(page => page && typeof page.id === 'string' && typeof page.title === 'string' && Array.isArray(page.blocks))
+      );
       if (
+        !validPages ||
+        (activePageId !== null && typeof activePageId !== 'string') ||
         !Array.isArray(categories) ||
         !Array.isArray(pinned) ||
         !settings || typeof settings !== 'object' || Array.isArray(settings) ||
@@ -83,9 +95,29 @@ async function startServer() {
 
       await workspaces.replaceOne(
         { _id: 'default' },
-        { _id: 'default', categories, pinned, settings, notepad, activeNoteId, stickyNotes: keepActiveStickyNotes(stickyNotes) },
+        { _id: 'default', categories, pinned, settings, notepad, activeNoteId, activePageId, stickyNotes: keepActiveStickyNotes(stickyNotes) },
         { upsert: true },
       );
+
+      if (Array.isArray(pages)) {
+        // Only write pages whose revision or position changed, so typing in a big workspace stays cheap.
+        const existing = await pageDocuments.find({ workspaceId: 'default' }, { projection: { id: 1, rev: 1, order: 1 } }).toArray();
+        const known = new Map(existing.map(doc => [doc.id, doc]));
+        const writes = [];
+        pages.forEach((page, order) => {
+          const prev = known.get(page.id);
+          if (prev && prev.rev === page.rev && prev.order === order && page.rev !== undefined) return;
+          writes.push({
+            updateOne: {
+              filter: { workspaceId: 'default', id: page.id },
+              update: { $set: { ...page, workspaceId: 'default', order } },
+              upsert: true,
+            },
+          });
+        });
+        if (writes.length) await pageDocuments.bulkWrite(writes);
+        await pageDocuments.deleteMany({ workspaceId: 'default', id: { $nin: pages.map(page => page.id) } });
+      }
 
       if (notes.length) {
         await noteDocuments.bulkWrite(notes.map((note, order) => ({
