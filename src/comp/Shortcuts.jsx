@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Download, Upload, HelpCircle, Search, Plus, Pencil, X, Pin, NotebookPen, Link2, LogOut } from 'lucide-react';
+import { Download, Upload, HelpCircle, Search, Plus, Pencil, X, Pin, NotebookPen, Link2, LogOut, FileText } from 'lucide-react';
 import NotesPage from './NotesPage.jsx';
+import PagesPage from './pages/PagesPage.jsx';
 import StickyNotesPanel from './StickyBoard.jsx';
 import { useLogo } from './logo.js';
 import DefaultLogo from './DefaultLogo.jsx';
@@ -126,12 +127,15 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
   const [notes, setNotes] = useState([]);
   const [activeNoteId, setActiveNoteId] = useState(null);
   const [stickyNotes, setStickyNotes] = useState([]);
+  const [pages, setPages] = useState([]); // Notion-style pages (the "Pages" tab)
+  const [activePagesId, setActivePagesId] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [databaseError, setDatabaseError] = useState('');
   const [toast, setToast] = useState('');
   const [search, setSearch] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
-  const [activePage, setActivePage] = useState(() => window.location.hash === '#notes' ? 'notes' : 'links');
+  const routeFromHash = () => (window.location.hash === '#notes' ? 'notes' : window.location.hash === '#pages' ? 'pages' : 'links');
+  const [activePage, setActivePage] = useState(routeFromHash);
   const [modal, setModal] = useState(null);
   const [draggingId, setDraggingId] = useState(null);
   const [dropTargetId, setDropTargetId] = useState(null);
@@ -143,7 +147,7 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
   const saveQueue = useRef(Promise.resolve());
 
   useEffect(() => {
-    const handleRouteChange = () => setActivePage(window.location.hash === '#notes' ? 'notes' : 'links');
+    const handleRouteChange = () => setActivePage(routeFromHash());
     window.addEventListener('hashchange', handleRouteChange);
     return () => window.removeEventListener('hashchange', handleRouteChange);
   }, []);
@@ -202,6 +206,9 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
           ? state.activeNoteId
           : restoredNotes[0]?.id || null);
         setStickyNotes(state.stickyNotes || []);
+        const storedPages = Array.isArray(state.pages) ? state.pages : [];
+        setPages(storedPages);
+        setActivePagesId(storedPages.some(page => page.id === state.activePageId) ? state.activePageId : null);
         setDatabaseError('');
       } catch (error) {
         if (!cancelled) setDatabaseError(error.message || 'Could not connect to MongoDB.');
@@ -219,7 +226,7 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
     if (!loaded || databaseError) return undefined;
     const timer = setTimeout(() => {
       const activeNote = notes.find(note => note.id === activeNoteId);
-      const state = { categories, pinned, settings, notepad: activeNote?.content || '', notes, activeNoteId, stickyNotes };
+      const state = { categories, pinned, settings, notepad: activeNote?.content || '', notes, activeNoteId, stickyNotes, pages, activePageId: activePagesId };
       saveQueue.current = saveQueue.current.then(async () => {
         const response = await fetch('/api/state', {
           method: 'PUT',
@@ -233,7 +240,7 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
       });
     }, 300);
     return () => clearTimeout(timer);
-  }, [categories, pinned, settings, notes, activeNoteId, stickyNotes, loaded, databaseError]);
+  }, [categories, pinned, settings, notes, activeNoteId, stickyNotes, pages, activePagesId, loaded, databaseError]);
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -269,7 +276,7 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
   }, [stickyNotes, loaded, showToast]);
 
   function navigateTo(page) {
-    const nextHash = page === 'notes' ? '#notes' : '#links';
+    const nextHash = page === 'notes' ? '#notes' : page === 'pages' ? '#pages' : '#links';
     setActivePage(page);
     if (window.location.hash !== nextHash) window.location.hash = nextHash;
   }
@@ -442,7 +449,7 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
   /* ----- export / import ----- */
   function handleExport() {
     const activeNote = notes.find(note => note.id === activeNoteId);
-    const data = JSON.stringify({ categories, pinned, settings, notes, activeNoteId, notepad: activeNote?.content || '', stickyNotes }, null, 2);
+    const data = JSON.stringify({ categories, pinned, settings, notes, activeNoteId, notepad: activeNote?.content || '', stickyNotes, pages, activePageId: activePagesId }, null, 2);
     const blob = new Blob([data], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -473,6 +480,11 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
           ? parsed.activeNoteId
           : importedNotes[0]?.id || null);
         setStickyNotes(parsed.stickyNotes || []);
+        // Older backups have no pages; leave the current pages untouched in that case.
+        if (Array.isArray(parsed.pages)) {
+          setPages(parsed.pages);
+          setActivePagesId(parsed.pages.some(page => page.id === parsed.activePageId) ? parsed.activePageId : null);
+        }
         showToast('Imported!');
       }
     } catch (e) {
@@ -489,7 +501,7 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
   useEffect(() => {
     function onKeyDown(e) {
       const tag = document.activeElement.tagName;
-      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement.isContentEditable;
       if (e.key === '/' && !typing) { e.preventDefault(); searchRef.current?.focus(); }
       if (!typing && /^[1-9]$/.test(e.key)) {
         const flat = categories.flatMap(c => c.shortcuts);
@@ -540,6 +552,7 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
           <nav className="segmented" aria-label="Workspace pages">
             <button type="button" onClick={() => navigateTo('links')} aria-current={activePage === 'links' ? 'page' : undefined} className={activePage === 'links' ? 'active' : ''}><Link2 size={14} />Links</button>
             <button type="button" onClick={() => navigateTo('notes')} aria-current={activePage === 'notes' ? 'page' : undefined} className={activePage === 'notes' ? 'active' : ''}><NotebookPen size={14} />Notes<span className="seg-count">{notes.length}</span></button>
+            <button type="button" onClick={() => navigateTo('pages')} aria-current={activePage === 'pages' ? 'page' : undefined} className={activePage === 'pages' ? 'active' : ''}><FileText size={14} />Pages<span className="seg-count">{pages.filter(page => !page.trashed).length}</span></button>
           </nav>
           <div className="topbar-actions">
             <IconButton className="hide-sm" icon={<Download size={17} />} title="Export shortcuts" onClick={handleExport} />
@@ -551,8 +564,17 @@ export default function ShortcutsApp({ onSignOut, onUnauthorized }) {
         </div>
       </header>
 
-      <main className="page">
-        {activePage === 'notes' ? (
+      <main className={`page ${activePage === 'pages' ? 'page-wide' : ''}`}>
+        {activePage === 'pages' ? (
+          <PagesPage
+            pages={pages}
+            setPages={setPages}
+            activeId={activePagesId}
+            setActiveId={setActivePagesId}
+            oldNotes={notes}
+            showToast={showToast}
+          />
+        ) : activePage === 'notes' ? (
           <NotesPage
             notes={notes}
             activeNoteId={activeNoteId}
